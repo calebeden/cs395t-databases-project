@@ -42,6 +42,7 @@ rstest = "0.19.0"
 bytemuck = { version = "1.24.0", features = ["must_cast"] }
 
 [features]
+cache-experiments = []
 shuttle = []
 tracing = ["dep:tracing"]
 #spdk = ["dep:spdk-rs", "dep:crossbeam-queue"]
@@ -80,3 +81,7 @@ metrics-rt-debug-timer = [
 
 [profile.release]
 debug = true
+
+[[example]]
+name = "cache_experiment"
+required-features = ["cache-experiments", "metrics-rt"]

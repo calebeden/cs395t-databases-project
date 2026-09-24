@@ -6,3 +6,7 @@
 /.vs
 /.vscode
 /.jj
+/.local-tools/
+/experiments/.venv/
+/experiments/results/
+__pycache__/

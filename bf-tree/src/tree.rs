@@ -110,6 +110,28 @@ impl Default for BfTree {
 }
 
 impl BfTree {
+    /// Empty the leaf cache before a controlled benchmark, preserving its records.
+    ///
+    /// Requires exclusive access and disables neither the OS file cache nor device caches.
+    /// Dirty pages are merged through the normal eviction path. This experimental helper
+    /// is intentionally unavailable in regular builds and rejects cache-only/snapshot trees.
+    #[cfg(feature = "cache-experiments")]
+    pub fn clear_cache_for_experiment(&mut self) {
+        assert!(
+            !self.cache_only,
+            "cache-only eviction would discard records"
+        );
+        assert!(!self.config.use_snapshot, "use a tree without snapshots");
+        self.storage.circular_buffer.drain(|handle| {
+            if eviction_callback(&handle, self).is_ok() {
+                Ok(handle)
+            } else {
+                Err(handle)
+            }
+        });
+        self.storage.vfs.flush();
+    }
+
     pub(crate) const ROOT_IS_LEAF_MASK: u64 = 0x8000_0000_0000_0000; // This is quite error-prone, make sure the mask is not conflicting with the page id definition.
 
     /// Create the size classes of all memory pages in acending order based on the record size (key + value) and the leaf page size

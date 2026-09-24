@@ -167,6 +167,10 @@ Fuzz testing is a bug finding technique that generates random inputs to the syst
 
 ### Benchmarking
 
+For a portable local comparison of mini-page and full-page read caching, with
+generated datasets, recorded metrics, and Python plots, see
+[the cache experiment guide](experiments/README.md).
+
 Check the [benchmark](benchmark/README.md) folder for more details.
 
 ```bash
