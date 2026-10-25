@@ -48,11 +48,11 @@ coverage/
 
 # VS Code: ignore machine-specific data, keep shareable configuration
 .vscode/*
-!.vscode/settings.json
-!.vscode/tasks.json
-!.vscode/launch.json
-!.vscode/extensions.json
-!.vscode/c_cpp_properties.json
+.vscode/settings.json
+.vscode/tasks.json
+.vscode/launch.json
+.vscode/extensions.json
+.vscode/c_cpp_properties.json
 *.VC.db
 *.VC.opendb
 ipch/

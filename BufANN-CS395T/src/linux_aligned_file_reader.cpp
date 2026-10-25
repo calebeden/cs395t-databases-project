@@ -69,6 +69,13 @@ namespace {
                       << ::strerror((int) -ret) << ", try #" << n_tries + 1;
             exit(-1);
           } else {
+            for (uint64_t i = 0; i < n_ops; ++i) {
+              const auto* completed = reinterpret_cast<const iocb_t*>(evts[i].obj);
+              if (evts[i].res2 != 0 ||
+                  evts[i].res != static_cast<long>(completed->u.c.nbytes)) {
+                throw std::runtime_error("incomplete or failed heap AIO read");
+              }
+            }
             break;
           }
         }
