@@ -91,9 +91,13 @@ provision_index_into() {
     cache_dir="$EVAL_CACHED/$DATASET/BufANN/${canon_id}_${DATA_TYPE}_dim${dim}_R${degree_cap}_pq${pq_chunks}"
 
     safe_mutable_path "$index_dir" >/dev/null
-    if eval_cache_try_restore "$cache_dir" "$index_dir"; then
-        note "Reusing cached BufANN converted index -> $index_dir"
-        return 0
+    if [[ -f "$cache_dir/$DATASET.heap" && -f "$cache_dir/$DATASET.meta" ]]; then
+        if eval_cache_try_restore "$cache_dir" "$index_dir"; then
+            note "Reusing cached BufANN converted index -> $index_dir"
+            return 0
+        fi
+    elif [[ -e "$cache_dir" ]]; then
+        note "Ignoring incomplete BufANN index cache -> $cache_dir"
     fi
     if [[ -n "${BUFANN_CONVERTER:-}" ]]; then
         converter="$BUFANN_CONVERTER"
