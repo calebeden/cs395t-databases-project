@@ -477,37 +477,36 @@ graph_iterate_to_fixed_point_impl(
             PinnedFrame& frame = batch_frames[fi];
             if (!frame.valid()) continue;
             const NodeRID& rid = batch_rids[fi];
-            { // Release the page latch before fetching neighbor pages.
-                auto guard = frame.read_guard();
-                ConstNodeRef node = guard.read_node(rid);
-                if (!node.valid() || !store->is_active(n)) {
-                    continue;
-                }
+            auto guard = frame.read_guard();
+            ConstNodeRef node = guard.read_node(rid);
+            if (!node.valid() || !store->is_active(n)) {
+                batch_frames[fi] = PinnedFrame();
+                continue;
+            }
 
-                const float exact_dist =
-                    !use_pq
-                        ? frontier.distance
-                        : dist_cmp->compare(
-                              query, node.coords<T>(),
-                              aligned_dim);
-                if (!(scope == TraversalScope::SEARCH &&
-                      store->is_tag_deleted(store->node_tag(n)))) {
-                    results.emplace_back(n, exact_dist, true);
-                }
+            const float exact_dist =
+                !use_pq
+                    ? frontier.distance
+                    : dist_cmp->compare(
+                          query, node.coords<T>(),
+                          aligned_dim);
+            if (!(scope == TraversalScope::SEARCH &&
+                  store->is_tag_deleted(store->node_tag(n)))) {
+                results.emplace_back(n, exact_dist, true);
+            }
 
-                scratch->frontier_candidate_ids.clear();
-                if (scratch->frontier_candidate_ids.capacity() <
-                    scratch->frontier_candidate_ids.size() + node.degree()) {
-                    scratch->frontier_candidate_ids.reserve(
-                        scratch->frontier_candidate_ids.size() + node.degree());
-                }
-                const uint32_t* nbrs = node.neighbors();
-                for (uint16_t j = 0; j < node.degree(); ++j) {
-                    const uint32_t nbr_id = nbrs[j];
-                    auto inserted = visited.insert(nbr_id);
-                    if (inserted.second) {
-                        scratch->frontier_candidate_ids.push_back(nbr_id);
-                    }
+            scratch->frontier_candidate_ids.clear();
+            if (scratch->frontier_candidate_ids.capacity() <
+                scratch->frontier_candidate_ids.size() + node.degree()) {
+                scratch->frontier_candidate_ids.reserve(
+                    scratch->frontier_candidate_ids.size() + node.degree());
+            }
+            const uint32_t* nbrs = node.neighbors();
+            for (uint16_t j = 0; j < node.degree(); ++j) {
+                const uint32_t nbr_id = nbrs[j];
+                auto inserted = visited.insert(nbr_id);
+                if (inserted.second) {
+                    scratch->frontier_candidate_ids.push_back(nbr_id);
                 }
             }
 
@@ -1181,7 +1180,7 @@ std::vector<uint32_t> InPlaceGraphStore::reclaim_delete_pending_ids(
                 continue;
             }
             auto guard = frame.write_guard();
-            char* page_data = guard.page_data();
+            char* page_data = frame._frame->data;
             uint8_t* bitmap = reinterpret_cast<uint8_t*>(page_data + 8);
             uint16_t freed_on_page = 0;
             while (cursor < reclaim_items.size() &&
@@ -1205,6 +1204,7 @@ std::vector<uint32_t> InPlaceGraphStore::reclaim_delete_pending_ids(
                 ++freed_on_page;
             }
             if (freed_on_page > 0) {
+                frame.mark_dirty();
                 freed_counts.push_back(PageFreedCount{page_id, freed_on_page});
             }
         }

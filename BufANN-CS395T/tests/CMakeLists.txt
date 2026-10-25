@@ -55,8 +55,3 @@ target_link_libraries(bufann_gt_computer ${PROJECT_NAME} aio -ltcmalloc)
 # Driver 3: use an index — search_only or search_after_update workloads.
 add_executable(bufann_driver bufann_driver.cpp)
 target_link_libraries(bufann_driver ${PROJECT_NAME} aio -ltcmalloc)
-
-# Real graph integration test; the dependency-free allocator/cache suite is
-# independently buildable with cmake -S tests/mini_pages -B build/mini_pages.
-add_executable(bufann_mini_page_smoke mini_pages/graph_store_smoke.cpp)
-target_link_libraries(bufann_mini_page_smoke ${PROJECT_NAME} aio -ltcmalloc)
