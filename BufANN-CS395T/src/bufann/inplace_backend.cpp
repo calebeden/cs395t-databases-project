@@ -41,9 +41,9 @@ class LinuxHeapPageIO final : public PosixHeapPageIO {
     ~LinuxHeapPageIO() override { _reader.deregister_all_threads(); }
     void read_batch(const std::vector<HeapReadRequest>& requests) override {
         if (requests.empty()) return;
-        if (_reader.get_ctx() == static_cast<io_context_t>(-1)) _reader.register_thread();
+        if (_reader.get_ctx() == (io_context_t)-1) _reader.register_thread();
         auto& ctx = _reader.get_ctx();
-        if (ctx == static_cast<io_context_t>(-1))
+        if (ctx == (io_context_t)-1)
             throw std::runtime_error("unable to create heap AIO context");
         std::vector<AlignedRead> reads;
         reads.reserve(requests.size());
