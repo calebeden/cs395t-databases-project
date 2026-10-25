@@ -969,6 +969,8 @@ struct MetricConfig {
     uint32_t delete_repair_L = 0;
     uint32_t beamwidth = 0;
     uint32_t buffer_pool_frames = 0;
+    double read_admission_probability = 0.20;
+    double second_chance_ratio = 0.10;
     uint32_t query_threads = 0;
     uint32_t insert_threads = 0;
     uint32_t delete_threads = 0;
@@ -1028,6 +1030,12 @@ struct StatsSnapshot {
     uint64_t cache_misses = 0;
     uint64_t page_fault_total = 0;
     uint64_t pages_flushed = 0;
+    uint64_t mini_page_admissions = 0;
+    uint64_t mini_page_admission_skips = 0;
+    uint64_t mini_page_promotions = 0;
+    uint64_t mini_page_grows = 0;
+    uint64_t mini_page_cold_records = 0;
+    uint64_t mini_page_write_throughs = 0;
     uint64_t query_io_ns = 0;
 };
 
@@ -1045,6 +1053,12 @@ static StatsSnapshot snapshot_stats(const InPlaceIOStats &stats,
     s.cache_misses = stats.cache_misses.load(std::memory_order_relaxed);
     s.page_fault_total = stats.page_fault_total.load(std::memory_order_relaxed);
     s.pages_flushed = stats.pages_flushed.load(std::memory_order_relaxed);
+    s.mini_page_admissions = stats.mini_page_admissions.load(std::memory_order_relaxed);
+    s.mini_page_admission_skips = stats.mini_page_admission_skips.load(std::memory_order_relaxed);
+    s.mini_page_promotions = stats.mini_page_promotions.load(std::memory_order_relaxed);
+    s.mini_page_grows = stats.mini_page_grows.load(std::memory_order_relaxed);
+    s.mini_page_cold_records = stats.mini_page_cold_records.load(std::memory_order_relaxed);
+    s.mini_page_write_throughs = stats.mini_page_write_throughs.load(std::memory_order_relaxed);
     s.query_io_ns = stats.query_io_ns.load(std::memory_order_relaxed);
     // Fold pin_batch (libaio) numbers into the simple counters so reported
     // miss-ratio and avg-I/O-ns formulas remain agnostic to batching.
@@ -1074,6 +1088,12 @@ static StatsSnapshot stats_delta(const StatsSnapshot &after,
     s.page_fault_total =
         saturated_sub(after.page_fault_total, before.page_fault_total);
     s.pages_flushed = saturated_sub(after.pages_flushed, before.pages_flushed);
+    s.mini_page_admissions = saturated_sub(after.mini_page_admissions, before.mini_page_admissions);
+    s.mini_page_admission_skips = saturated_sub(after.mini_page_admission_skips, before.mini_page_admission_skips);
+    s.mini_page_promotions = saturated_sub(after.mini_page_promotions, before.mini_page_promotions);
+    s.mini_page_grows = saturated_sub(after.mini_page_grows, before.mini_page_grows);
+    s.mini_page_cold_records = saturated_sub(after.mini_page_cold_records, before.mini_page_cold_records);
+    s.mini_page_write_throughs = saturated_sub(after.mini_page_write_throughs, before.mini_page_write_throughs);
     s.query_io_ns = saturated_sub(after.query_io_ns, before.query_io_ns);
     return s;
 }
@@ -1087,6 +1107,12 @@ static void add_stats(StatsSnapshot &total, const StatsSnapshot &delta) {
     total.cache_misses += delta.cache_misses;
     total.page_fault_total += delta.page_fault_total;
     total.pages_flushed += delta.pages_flushed;
+    total.mini_page_admissions += delta.mini_page_admissions;
+    total.mini_page_admission_skips += delta.mini_page_admission_skips;
+    total.mini_page_promotions += delta.mini_page_promotions;
+    total.mini_page_grows += delta.mini_page_grows;
+    total.mini_page_cold_records += delta.mini_page_cold_records;
+    total.mini_page_write_throughs += delta.mini_page_write_throughs;
     total.query_io_ns += delta.query_io_ns;
 }
 
@@ -1120,6 +1146,12 @@ static void emit_bufann_logical_io(std::ostream &out, bool &first,
 
 static void emit_bufann_storage_stats(std::ostream &out, bool &first,
                                       const StatsSnapshot &stats) {
+    bufann_bench::json_kv(out, first, "mini_page_admissions", stats.mini_page_admissions);
+    bufann_bench::json_kv(out, first, "mini_page_admission_skips", stats.mini_page_admission_skips);
+    bufann_bench::json_kv(out, first, "mini_page_promotions", stats.mini_page_promotions);
+    bufann_bench::json_kv(out, first, "mini_page_grows", stats.mini_page_grows);
+    bufann_bench::json_kv(out, first, "mini_page_cold_records", stats.mini_page_cold_records);
+    bufann_bench::json_kv(out, first, "mini_page_write_throughs", stats.mini_page_write_throughs);
     const uint64_t cache_misses = stats.cache_misses;
     const uint64_t cache_lookups = stats.cache_hits + cache_misses;
     bufann_bench::json_kv(out, first, "cache_hits", stats.cache_hits);
@@ -1769,6 +1801,8 @@ static void emit_canonical_search_json(std::ostream &out,
     bufann_bench::json_kv(out, first, "beamwidth", config.beamwidth);
     bufann_bench::json_kv(out, first, "buffer_pool_frames",
                            config.buffer_pool_frames);
+    bufann_bench::json_kv(out, first, "read_admission_probability", config.read_admission_probability);
+    bufann_bench::json_kv(out, first, "second_chance_ratio", config.second_chance_ratio);
     bufann_bench::json_kv(out, first, "query_threads",
                            config.query_threads);
     bufann_bench::json_kv(out, first, "query_count", s.nqueries);
@@ -1842,6 +1876,8 @@ static void emit_canonical_update_json(std::ostream &out,
     bufann_bench::json_kv(out, first, "beamwidth", config.beamwidth);
     bufann_bench::json_kv(out, first, "buffer_pool_frames",
                            config.buffer_pool_frames);
+    bufann_bench::json_kv(out, first, "read_admission_probability", config.read_admission_probability);
+    bufann_bench::json_kv(out, first, "second_chance_ratio", config.second_chance_ratio);
     bufann_bench::json_kv(out, first, "query_threads",
                            config.query_threads);
     bufann_bench::json_kv(out, first, "insert_threads",
@@ -1975,6 +2011,10 @@ static int run_workload(int argc, char **argv) {
         std::stoul(get_arg(argc, argv, "--beamwidth", "4")));
     cfg.buffer_pool_frames = static_cast<uint32_t>(
         std::stoul(get_arg(argc, argv, "--buffer_pool_frames", "16384")));
+    cfg.read_admission_probability = std::stod(
+        get_arg(argc, argv, "--read_admission_probability", "0.20"));
+    cfg.second_chance_ratio = std::stod(
+        get_arg(argc, argv, "--second_chance_ratio", "0.10"));
     cfg.pq_chunks = static_cast<uint32_t>(
         std::stoul(get_arg(argc, argv, "--pq_chunks", "0")));
     cfg.max_dataset_size = static_cast<uint32_t>(
@@ -2166,6 +2206,8 @@ static int run_workload(int argc, char **argv) {
     metric_config.delete_repair_L = cfg.delete_repair_L;
     metric_config.beamwidth = cfg.beamwidth;
     metric_config.buffer_pool_frames = cfg.buffer_pool_frames;
+    metric_config.read_admission_probability = cfg.read_admission_probability;
+    metric_config.second_chance_ratio = cfg.second_chance_ratio;
     metric_config.query_threads = query_threads;
     metric_config.insert_threads =
         workload == "search_after_update" ? pool_threads : insert_threads;
@@ -3200,6 +3242,7 @@ int main(int argc, char **argv) {
             << "        [--gt_file <path>] [--recall_at N] [--search_L N]\n"
             << "        [--beamwidth N] [--query_threads N] [--warmup_threads N]\n"
             << "        [--R N] [--L N] [--C N] [--buffer_pool_frames N]\n"
+            << "        [--read_admission_probability 0.20] [--second_chance_ratio 0.10]\n"
             << "        [--pq_chunks N] [--max_dataset_size N] [--result_file <path>]\n"
             << "  update workloads:\n"
             << "        [--full_data_file <path>]\n"

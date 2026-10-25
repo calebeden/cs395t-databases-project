@@ -24,6 +24,8 @@
 #include <parallel_hashmap/phmap.h>
 
 #include "distance.h"
+#include "bufann/buffer_pool_stats.h"
+#include "bufann/mini_page_buffer_pool.h"
 #include "neighbor.h"
 #include "pq_table.h"
 #include "utils.h"
@@ -61,61 +63,7 @@ enum class TraversalScope : uint8_t { SEARCH = 0, INSERT = 1 };
 // ---------------------------------------------------------------------------
 // InPlaceIOStats
 // ---------------------------------------------------------------------------
-struct InPlaceIOStats {
-    std::atomic<uint64_t> sequential_read_ios{0};
-    std::atomic<uint64_t> sequential_read_bytes{0};
-    std::atomic<uint64_t> buffer_pool_write_ios{0};
 
-    std::atomic<uint64_t> cache_hits{0};
-    std::atomic<uint64_t> cache_misses{0};
-    std::atomic<uint64_t> evictions{0};
-    std::atomic<uint64_t> dirty_evictions{0};
-    std::atomic<uint64_t> page_fault_total{0};
-    std::atomic<uint64_t> page_fault_with_evict{0};
-    std::atomic<uint64_t> page_fault_no_evict{0};
-    std::atomic<uint64_t> page_fault_total_ns{0};
-    std::atomic<uint64_t> page_in_ns{0};
-    std::atomic<uint64_t> eviction_total_ns{0};
-    std::atomic<uint64_t> eviction_scan_ns{0};
-    std::atomic<uint64_t> eviction_wait_pins_ns{0};
-    std::atomic<uint64_t> eviction_flush_ns{0};
-    std::atomic<uint64_t> page_fault_page_table_ns{0};
-    std::atomic<uint64_t> page_fault_frame_setup_ns{0};
-
-    // Batched pin via libaio. Tracked separately to keep batch I/O distinguishable
-    // in-process; the driver folds these into the simple page_fault_* / page_in_ns
-    // counters before emitting JSON.
-    std::atomic<uint64_t> batch_pin_calls{0};
-    std::atomic<uint64_t> batch_misses_total{0};
-    std::atomic<uint64_t> batch_with_evict{0};
-    std::atomic<uint64_t> batch_no_evict{0};
-    std::atomic<uint64_t> batch_io_ns_total{0};
-
-    std::atomic<uint64_t> pages_flushed{0};
-    std::atomic<uint64_t> dirty_page_bytes_flushed{0};
-
-    std::atomic<uint64_t> total_inserts{0};
-    std::atomic<uint64_t> total_deletes{0};
-
-    std::atomic<uint64_t> repair_queue_length{0};
-
-    std::atomic<uint64_t> query_comparable_cpu_ns{0};
-    std::atomic<uint64_t> query_comparable_cmps{0};
-    std::atomic<uint64_t> query_io_ns{0};
-    std::atomic<uint64_t> update_io_ns{0};
-    std::atomic<uint64_t> total_io_ns{0};
-
-    void   reset();
-    std::string to_json() const;
-    void record_io_ns(bool is_query, uint64_t ns) {
-        total_io_ns.fetch_add(ns, std::memory_order_relaxed);
-        if (is_query) {
-            query_io_ns.fetch_add(ns, std::memory_order_relaxed);
-        } else {
-            update_io_ns.fetch_add(ns, std::memory_order_relaxed);
-        }
-    }
-};
 
 // ---------------------------------------------------------------------------
 // PackedSlotHeader -- 8 bytes, on-disk
@@ -139,7 +87,6 @@ class FrameReadGuard;
 class FrameWriteGuard;
 class ConstNodeRef;
 class MutableNodeRef;
-enum class FrameRegion : uint8_t;
 
 struct NodeRID {
     uint32_t page_id = INVALID_PAGE;
@@ -170,7 +117,6 @@ struct NodeRID {
 };
 static_assert(sizeof(NodeRID) == 8, "NodeRID should fit in existing padding");
 
-struct PageFrame;
 
 class ConstNodeRef {
  public:
@@ -218,14 +164,17 @@ class MutableNodeRef {
  private:
     friend class FrameWriteGuard;
     MutableNodeRef(InPlaceGraphStore* store, char* slot_ptr,
-                   FrameWriteGuard* guard);
+                   uint16_t slot_idx, FrameWriteGuard* guard);
     void mark_dirty();
 
     InPlaceGraphStore* _store = nullptr;
     char* _slot_ptr = nullptr;
     FrameWriteGuard* _guard = nullptr;
+    uint16_t _slot_idx = 0;
 };
 
+// Compatibility handle for a heap page. Cached data belongs to mini-pages;
+// guards own node copies, so no raw pointer pins an arena allocation.
 class PinnedFrame {
  public:
     PinnedFrame() = default;
@@ -233,13 +182,10 @@ class PinnedFrame {
     PinnedFrame& operator=(const PinnedFrame&) = delete;
     PinnedFrame(PinnedFrame&& other) noexcept;
     PinnedFrame& operator=(PinnedFrame&& other) noexcept;
-    ~PinnedFrame();
-
-    bool valid() const { return _store != nullptr && _frame != nullptr; }
+    ~PinnedFrame() = default;
+    bool valid() const { return _store != nullptr; }
     uint32_t page_id() const { return _page_id; }
-    uint64_t version() const;
     uint16_t slots_per_page() const;
-
     FrameReadGuard read_guard();
     FrameWriteGuard write_guard();
 
@@ -247,22 +193,16 @@ class PinnedFrame {
     friend class InPlaceGraphStore;
     friend class FrameReadGuard;
     friend class FrameWriteGuard;
-    PinnedFrame(InPlaceGraphStore* store, PageFrame* frame, uint32_t page_id,
-                FrameRegion hint);
+    PinnedFrame(InPlaceGraphStore* store, uint32_t page_id, AccessMode mode,
+                bool transient = false, bool sequential = false,
+                std::shared_ptr<MiniPageBufferPool::PrefetchedPage> prefetch = {});
     void release();
-    void mark_dirty();
-    char* slot_ptr(uint16_t slot_idx);
-    const char* slot_ptr(uint16_t slot_idx) const;
-    bool slot_occupied(uint16_t slot_idx) const;
-    uint32_t header_bytes() const;
-    uint32_t bitmap_bytes() const;
-
     InPlaceGraphStore* _store = nullptr;
-    PageFrame* _frame = nullptr;
     uint32_t _page_id = INVALID_PAGE;
-    FrameRegion _hint{};
-    bool _dirty = false;
-    bool _discard = false;
+    AccessMode _mode = READ;
+    bool _transient = false;
+    bool _sequential = false;
+    std::shared_ptr<MiniPageBufferPool::PrefetchedPage> _prefetched;
 };
 
 class FrameReadGuard {
@@ -272,16 +212,14 @@ class FrameReadGuard {
     FrameReadGuard& operator=(const FrameReadGuard&) = delete;
     FrameReadGuard(FrameReadGuard&&) noexcept = default;
     FrameReadGuard& operator=(FrameReadGuard&&) noexcept = default;
-    ~FrameReadGuard() = default;
-
     ConstNodeRef read_node(uint16_t slot_idx) const;
     ConstNodeRef read_node(const NodeRID& rid) const;
-
  private:
     friend class PinnedFrame;
     explicit FrameReadGuard(PinnedFrame* frame);
-    PinnedFrame* _frame = nullptr;
-    std::shared_lock<std::shared_mutex> _lock;
+    InPlaceGraphStore* _store = nullptr;
+    uint32_t _page_id = INVALID_PAGE;
+    std::unique_ptr<MiniPageBufferPool::ReadAccess> _access;
 };
 
 class FrameWriteGuard {
@@ -290,25 +228,26 @@ class FrameWriteGuard {
     FrameWriteGuard(const FrameWriteGuard&) = delete;
     FrameWriteGuard& operator=(const FrameWriteGuard&) = delete;
     FrameWriteGuard(FrameWriteGuard&&) noexcept = default;
-    FrameWriteGuard& operator=(FrameWriteGuard&&) noexcept = default;
-    ~FrameWriteGuard();
-
+    FrameWriteGuard& operator=(FrameWriteGuard&& other);
+    // Normal scope exit commits before releasing the page latch. During stack
+    // unwinding the staged changes are discarded. Explicit commit reports I/O
+    // failures at a caller-selected point.
+    ~FrameWriteGuard() noexcept(false);
     ConstNodeRef read_node(uint16_t slot_idx) const;
     ConstNodeRef read_node(const NodeRID& rid) const;
     MutableNodeRef write_node(uint16_t slot_idx);
     MutableNodeRef write_node(const NodeRID& rid);
+    char* page_data(); // temporary full page for slot allocation/reclamation
     void commit();
-
  private:
     friend class PinnedFrame;
     friend class MutableNodeRef;
     explicit FrameWriteGuard(PinnedFrame* frame);
-    void mark_dirty();
-
-    PinnedFrame* _frame = nullptr;
-    std::unique_lock<std::shared_mutex> _lock;
-    bool _dirty = false;
-    bool _committed = false;
+    void mark_dirty(uint16_t slot_idx);
+    InPlaceGraphStore* _store = nullptr;
+    uint32_t _page_id = INVALID_PAGE;
+    int _uncaught_on_entry = 0;
+    std::unique_ptr<MiniPageBufferPool::WriteAccess> _access;
 };
 
 struct QueryBatchItem {
@@ -367,178 +306,8 @@ struct InPlaceSearchScratch {
     ~InPlaceSearchScratch();
 };
 
-// ---------------------------------------------------------------------------
-// SpinLock — TTAS spinlock; satisfies BasicLockable (std::lock_guard compatible)
-// ---------------------------------------------------------------------------
-struct SpinLock {
-    std::atomic<bool> _locked{false};
-
-    void lock() noexcept {
-        for (;;) {
-            // Test-and-Test-and-Set: relaxed load avoids cache-line invalidation
-            if (!_locked.load(std::memory_order_relaxed) &&
-                !_locked.exchange(true, std::memory_order_acquire))
-                return;
-            _mm_pause();
-        }
-    }
-
-    void unlock() noexcept {
-        _locked.store(false, std::memory_order_release);
-    }
-
-    bool try_lock() noexcept {
-        return !_locked.load(std::memory_order_relaxed) &&
-               !_locked.exchange(true, std::memory_order_acquire);
-    }
-};
-
-// ---------------------------------------------------------------------------
-// PageFrame + FrameRegion
-// ---------------------------------------------------------------------------
-enum class FrameRegion : uint8_t { QUERY = 0, UPDATE = 1, SHARED = 2 };
-enum class FrameState : uint8_t { FREE = 0, LOADING = 1, READY = 2, FLUSHING = 3, EVICTING = 4 };
-
-struct PageFrame {
-    std::atomic<uint32_t> page_id{INVALID_PAGE};
-    std::atomic<uint64_t> generation{1};
-    std::atomic<uint8_t> state{static_cast<uint8_t>(FrameState::FREE)};
-    char*       data      = nullptr;
-    std::atomic<bool> dirty{false};
-    std::atomic<uint32_t> pin_count{0};
-    std::atomic<uint32_t> update_pin_count{0};
-    std::atomic<uint8_t> ref_bit{0};
-    mutable std::shared_mutex data_lock;
-    uint32_t frame_index = INVALID_PAGE;
-};
-
-// ---------------------------------------------------------------------------
-// BufferPool -- global CLOCK eviction and background flush
-// ---------------------------------------------------------------------------
-class BufferPool {
- public:
-    BufferPool();
-    ~BufferPool();
-
-    void init(uint32_t page_size, uint32_t num_frames,
-              const std::string& heap_path, InPlaceIOStats* stats,
-              uint32_t flush_budget_pages_per_cycle = 32,
-              uint32_t flush_wakeup_ms = 100,
-              bool truncate_heap = true);
-
-    PageFrame& pin(uint32_t page_id,
-                   FrameRegion hint = FrameRegion::QUERY);
-
-    // Blocking batched pin via libaio. On return, every entry of out_frames is
-    // pinned and READY. hint applies to all ids; duplicate ids resolve to the
-    // same PageFrame*. size() must be <= kPinBatchMax. Caller unpins each result.
-    static constexpr uint32_t kPinBatchMax = 256;
-    void pin_batch(const uint32_t* page_ids, PageFrame** out_frames,
-                   size_t n, FrameRegion hint = FrameRegion::QUERY,
-                   bool account_sequential_read = false);
-    PageFrame*  try_pin_resident(uint32_t page_id,
-                                 FrameRegion hint = FrameRegion::QUERY);
-    void       unpin_frame(PageFrame* frame, bool dirty = false,
-                           FrameRegion hint = FrameRegion::QUERY);
-    void       discard_frame(PageFrame* frame);
-    void       unpin(uint32_t page_id, bool dirty = false,
-                     FrameRegion hint = FrameRegion::QUERY);
-    void       protect_page(uint32_t page_id, uint8_t credit,
-                            FrameRegion hint = FrameRegion::QUERY);
-    void       mark_dirty(uint32_t page_id);
-    void       flush_all_dirty();
-    uint32_t   flush_dirty_budget(uint32_t max_pages);
-    // Grow the heap file by batch_size pages (called under InPlaceGraphStore::_pages_mtx).
-    // Returns the first new page_id; updates _total_pages.
-    uint32_t   grow_heap(uint32_t batch_size);
-    void       set_total_pages(uint32_t used_pages);
-
-    void start_bg_flush(float high_wm = 0.70f, float low_wm = 0.30f);
-    void stop_bg_flush();
-    void reset();
-    uint32_t dirty_page_count() const;
-    double dirty_ratio() const;
-    void set_flush_budget_pages_per_cycle(uint32_t flush_budget_pages_per_cycle);
-
-    uint32_t page_size() const { return _page_size; }
-    uint32_t num_frames() const { return _num_frames; }
-    uint32_t total_pages() const { return _total_pages.load(std::memory_order_acquire); }
-    uint32_t pin_count_of(uint32_t page_id) const;
-
- private:
-    struct ResidencySegment;
-    struct FrameWaitState {
-        std::mutex mtx;
-        std::condition_variable cv;
-    };
-
-    struct ShardState {
-        // Page table: phmap with std::shared_mutex per sub-map.
-        // if_contains (read) takes a shared lock; lazy_emplace_l / erase take an exclusive lock.
-        // 2^8 = 256 sub-maps per shard for fine-grained concurrency.
-        phmap::parallel_flat_hash_map<
-            uint32_t, uint32_t,
-            phmap::priv::hash_default_hash<uint32_t>,
-            phmap::priv::hash_default_eq<uint32_t>,
-            std::allocator<std::pair<const uint32_t, uint32_t>>,
-            8,
-            std::shared_mutex
-        > page_table;
-
-        // Cursor state: SpinLock (TTAS), never held during I/O or pin-count waits.
-        mutable SpinLock cursor_lock;
-        uint32_t clock_hand   = 0;
-        uint32_t flush_cursor = 0;
-
-        // Read-only after init — no lock needed.
-        uint32_t frame_begin   = 0;
-        uint32_t frame_end     = 0;
-    };
-
-    uint32_t shard_index(uint32_t page_id) const;
-    ShardState& shard_for_page(uint32_t page_id);
-    const ShardState& shard_for_page(uint32_t page_id) const;
-    uint32_t residency_segment_index(uint32_t page_id) const;
-    uint32_t residency_segment_offset(uint32_t page_id) const;
-    ResidencySegment* residency_segment(uint32_t page_id) const;
-    ResidencySegment* ensure_residency_segment(uint32_t page_id);
-    uint32_t lookup_resident_frame(uint32_t page_id) const;
-    void publish_resident_frame(uint32_t page_id, uint32_t frame_idx);
-    void clear_resident_frame(uint32_t page_id, uint32_t frame_idx);
-    PageFrame* try_pin_query_fast(uint32_t page_id);
-    void record_buffer_pool_write();
-    void mark_frame_dirty(PageFrame& frame);
-    void reset_residency_directory();
-    uint32_t evict_one(ShardState& shard, FrameRegion preferred,
-                       bool* used_eviction_out = nullptr);
-    std::vector<std::pair<uint32_t, std::vector<char>>> collect_dirty_frames(ShardState& shard, uint32_t max_frames, bool flush_all);
-    void     read_page(uint32_t page_id, char* buf);
-    void     write_page(uint32_t page_id, const char* buf);
-    void     bg_flush_loop(float high_wm, float low_wm);
-
-    static constexpr uint32_t kResidencySegmentBits = 14;
-    static constexpr uint32_t kResidencySegmentSize = 1u << kResidencySegmentBits;
-    static constexpr uint32_t kMaxResidencySegments = 1u << (32 - kResidencySegmentBits);
-
-    uint32_t         _page_size   = 0;
-    uint32_t         _num_frames  = 0;
-    std::deque<PageFrame> _frames;
-    std::vector<std::unique_ptr<FrameWaitState>> _frame_waiters;
-    std::vector<std::unique_ptr<ShardState>> _shards;
-    std::unique_ptr<std::atomic<ResidencySegment*>[]> _resident_page_frames;
-    int              _heap_fd     = -1;
-    // Shared with _heap_fd via use_external_fd(); does not own the fd.
-    std::unique_ptr<AlignedFileReader> _aio_reader;
-    std::atomic<uint32_t> _total_pages{0};
-    uint32_t         _num_shards = 1;
-    uint32_t         _flush_budget_pages_per_cycle = 32;
-    uint32_t         _flush_wakeup_ms = 100;
-    std::atomic<uint32_t> _dirty_frame_count{0};
-
-    std::thread         _flush_thread;
-    std::atomic<bool>   _flush_running{false};
-    InPlaceIOStats*     _stats = nullptr;
-};
+// Existing graph code uses this name for the batch-size limit.
+using BufferPool = MiniPageBufferPool;
 
 // ---------------------------------------------------------------------------
 // InPlaceGraphStore
@@ -557,7 +326,9 @@ class InPlaceGraphStore {
               uint32_t flush_budget_pages_per_cycle = 32,
               uint32_t flush_wakeup_ms = 100,
               bool truncate_heap = true,
-              uint32_t max_nodes = 0);
+              uint32_t max_nodes = 0,
+              double read_admission_probability = 0.20,
+              double second_chance_ratio = 0.10);
 
     // PQ support
     void load_pq_codes_from_disk_index(const std::string& pq_prefix,
@@ -639,7 +410,6 @@ class InPlaceGraphStore {
     void     reserve_meta_capacity(size_t needed);
 
     // Page-level pin count query for safe reclamation
-    uint32_t page_pin_count(uint32_t page_id) const;
 
     // PQ encode for new inserts
     template<typename T>
@@ -731,10 +501,11 @@ class InPlaceGraphStore {
     uint32_t slot_size() const { return _slot_size; }
     uint32_t page_size() const { return _page_size; }
     uint32_t max_degree() const { return _Mmax; }
-    uint32_t total_pages() const { return _bp.total_pages(); }
+    uint32_t total_pages() const { return _bp->total_pages(); }
     size_t   memory_usage_bytes() const;
-    void set_page_data_locks_enabled(bool enabled) { _page_data_locks_enabled = enabled; }
-    bool page_data_locks_enabled() const { return _page_data_locks_enabled; }
+    // Mini-page guards always latch for coherent reads and writes.
+    void set_page_data_locks_enabled(bool) {}
+    bool page_data_locks_enabled() const { return true; }
 
     // Memory breakdown for metrics
     size_t buffer_pool_bytes() const;
@@ -792,7 +563,7 @@ class InPlaceGraphStore {
     uint32_t _slot_size   = 0;
     uint32_t _slots_per_page = 0;
 
-    BufferPool     _bp;
+    std::unique_ptr<MiniPageBufferPool> _bp;
     InPlaceIOStats _stats;
     std::mutex _delete_pending_since_maintenance_mtx;
     std::vector<uint32_t> _delete_pending_since_maintenance;
@@ -821,7 +592,6 @@ class InPlaceGraphStore {
 
     static constexpr uint32_t kPageAllocBatchSize = 256;
 
-    bool _page_data_locks_enabled = false;
     mutable std::mutex _entry_mtx;
     std::array<uint32_t, kEntryPoolSize> _entry_pool;
     std::array<uint32_t, kReservoirSize> _node_reservoir;
