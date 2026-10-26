@@ -91,3 +91,53 @@ NTHREADS=16 MERGE_THREADS=8 bash benchmark/BufANN/sift/update.sh
 ```
 
 The mixed-update example assumes a 16-thread server and assigns eight threads to maintenance, leaving eight threads for concurrent queries. The workloads are query-only, insert-only, delete-only, and mixed updates. Each run writes `result.json` and `run.log` under `eval_tempfiles/<dataset>/BufANN/<workload>/`.
+
+## Skewed query workloads
+
+`benchmark/run_skewed_query.sh` creates one deterministic query trace and runs the existing query prepare/run scripts against it. It duplicates and reorders each query's deep-ground-truth row in exactly the same way, so recall is measured against the right answers for every repeated request. It does not build the canonical DiskANN graph; prepare/run still use the index artifacts expected by each baseline's scripts.
+
+For a Linux SIFT10M machine, point the dataset profile at the available files. `DATA_BIN` must be the full SIFT10M vector file and `DISKANN_INDEX_0P9B` must point to the canonical graph location used by the existing build scripts. For example:
+
+```bash
+export SIFT10M_ROOT="$PWD/datasets/sift10m"
+export DATA_BIN="$SIFT10M_ROOT/base.10m.bin" # use the actual base filename on the host
+export QUERY_BIN="$SIFT10M_ROOT/query.10k.bin"
+export SIFT10M_INDEX_DIR="/path/to/indexes/sift10m"
+```
+
+Build the software and index artifacts using the normal benchmark steps. Generate the deep ground truth once:
+
+```bash
+bash benchmark/scripts/build.sh
+bash benchmark/gen_deep_gt.sh sift10m
+bash benchmark/scripts/build_pq.sh sift10m
+bash benchmark/scripts/build_diskann_index.sh sift10m
+```
+
+Then run a trace of 100,000 requests where 80% are drawn from a hot set of 100 distinct query vectors:
+
+```bash
+SKEW_QUERY_COUNT=100000 \
+SKEW_HOT_SET_SIZE=100 \
+SKEW_HOT_SHARE=0.8 \
+SKEW_SEED=1 \
+bash benchmark/run_skewed_query.sh
+```
+
+The runner defaults to `BufANN DiskANN Greator SPFresh OdinANN`; choose a subset with, for example, `SKEW_BASELINES="BufANN DiskANN"`. Set `QUERY_THREADS` and the normal per-baseline search parameters as for existing query scripts. The selected baseline's query `prepare` and `query` scripts run in sequence; indexes that those scripts expect to exist must already be built. The generated query file, matching deep ground truth, source-row trace, and parameter manifest are stored under `eval_tempfiles/skew_traces/sift10m/`. Per-baseline measurements remain in their usual `eval_tempfiles/<dataset>/<baseline>/query/` directories.
+
+`SKEW_HOT_SHARE` is a fraction from 0 to 1. The generator rounds the corresponding hot request count to the nearest whole request, samples hot-set members with replacement, samples cold requests from outside the set, and shuffles the complete trace with the configured seed. The hot set itself is selected from the source query file using that seed.
+
+To combine query skew with the BufANN buffer-pool capacity sweep, enable the opt-in sweep mode:
+
+```bash
+SKEW_BASELINES="BufANN" \
+SKEW_BUFANN_SWEEP=1 \
+SKEW_QUERY_COUNT=100000 \
+SKEW_HOT_SET_SIZE=100 \
+SKEW_HOT_SHARE=0.8 \
+REPS=5 PCTS="1 2 3 5 7 10 15 20 30 40 50" \
+bash benchmark/run_skewed_query.sh
+```
+
+This generates the skew trace once, prepares BufANN once, then lets `sweep_query.sh` vary `BUFANN_BUFFER_POOL_FRAMES` over the requested heap-page percentages and repetitions. Set `DROP_CACHES=0` to skip the sweep's optional OS page-cache drop. The standalone skew run remains the default when `SKEW_BUFANN_SWEEP` is unset or `0`; use the sweep when you specifically want to compare buffer-pool capacities under the same skewed workload.
