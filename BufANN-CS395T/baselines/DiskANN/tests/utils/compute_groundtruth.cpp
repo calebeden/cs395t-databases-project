@@ -131,6 +131,11 @@ void exact_knn(const size_t dim, const size_t k,
   // OMP chunks (2048/16 = 128) to saturate a 96-core box, at the cost of 4x
   // dist_matrix (now ~80GB for PARTSIZE=10M).
   size_t q_batch_size = (1 << 11);
+  // Cap dist_matrix at ~8GB so small-RAM machines don't hit bad_alloc.
+  const size_t max_matrix_bytes = (size_t) 8 << 30;
+  size_t cap = max_matrix_bytes / (npoints * sizeof(float));
+  if (cap < 1) cap = 1;
+  if (q_batch_size > cap) q_batch_size = cap;
   float *dist_matrix = new float[(size_t) q_batch_size * (size_t) npoints];
 
   const _u64 nbatches = div_round_up(nqueries, q_batch_size);
