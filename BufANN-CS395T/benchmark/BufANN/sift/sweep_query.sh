@@ -31,9 +31,14 @@ for pct in $PCTS; do
             echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null 2>&1 \
                 || echo "warn: could not drop page cache (need passwordless sudo)" >&2
         fi
-        BUFANN_BUFFER_POOL_FRAMES="$frames" "$SCRIPT_DIR/query.sh" >"$OUT_DIR/$tag.log" 2>&1 \
-            || echo "run failed: $tag (see log)" >&2
-        [[ -f "$WORK_DIR/result.json" ]] && cp "$WORK_DIR/result.json" "$OUT_DIR/$tag.json"
+        # Do not accidentally copy a previous repetition's result if this run
+        # fails before query.sh writes a fresh result.json.
+        rm -f "$WORK_DIR/result.json"
+        if BUFANN_BUFFER_POOL_FRAMES="$frames" "$SCRIPT_DIR/query.sh" >"$OUT_DIR/$tag.log" 2>&1; then
+            [[ -f "$WORK_DIR/result.json" ]] && cp "$WORK_DIR/result.json" "$OUT_DIR/$tag.json"
+        else
+            echo "run failed: $tag (see log)" >&2
+        fi
     done
 done
 
