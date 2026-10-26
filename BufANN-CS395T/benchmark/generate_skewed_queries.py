@@ -110,6 +110,11 @@ def main() -> None:
     query_row_size = query_dim * SUPPORTED_TYPES[args.data_type]
     gt_ids_size = gt_k * 4
     gt_dists_size = gt_k * 4
+    # compute_groundtruth stores each output column contiguously across all
+    # queries: [header][all IDs][all distances][all tags]. A query's IDs and
+    # distances therefore live in separate regions of the file.
+    gt_ids_base = HEADER.size
+    gt_dists_base = HEADER.size + gt_count * gt_ids_size
 
     with args.queries.open("rb") as query_src, args.deep_gt.open("rb") as gt_src:
         expected_query_size = HEADER.size + query_count * query_row_size
@@ -130,9 +135,11 @@ def main() -> None:
         # ids / distances / tags output layout without holding the trace in RAM.
         with tempfile.TemporaryFile() as ids_tmp, tempfile.TemporaryFile() as dists_tmp:
             for query_id in trace_ids:
-                row_start = HEADER.size + query_id * gt_k * 12
-                copy_record(gt_src, ids_tmp, row_start, gt_ids_size, args.deep_gt)
-                copy_record(gt_src, dists_tmp, row_start + gt_ids_size,
+                copy_record(gt_src, ids_tmp,
+                            gt_ids_base + query_id * gt_ids_size,
+                            gt_ids_size, args.deep_gt)
+                copy_record(gt_src, dists_tmp,
+                            gt_dists_base + query_id * gt_dists_size,
                             gt_dists_size, args.deep_gt)
             with gt_out.open("wb") as out_gt:
                 out_gt.write(HEADER.pack(args.count, gt_k))
