@@ -470,7 +470,8 @@ static void init_store(BufANNIndex<T>& idx,
                    heap_path,
                    cfg.flush_budget_pages_per_cycle, cfg.flush_wakeup_ms,
                    truncate_heap, cfg.max_dataset_size,
-                   cfg.read_admission_probability, cfg.second_chance_ratio);
+                   cfg.read_admission_probability, cfg.second_chance_ratio,
+                   cfg.clock_scan_budget);
 
     if (cfg.pq_chunks > 0 && !idx.pq_prefix.empty()) {
         const std::string pivots_path = idx.pq_prefix + "_pq_pivots.bin";

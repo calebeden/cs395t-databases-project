@@ -327,8 +327,9 @@ class InPlaceGraphStore {
               uint32_t flush_wakeup_ms = 100,
               bool truncate_heap = true,
               uint32_t max_nodes = 0,
-              double read_admission_probability = 0.20,
-              double second_chance_ratio = 0.10);
+              double read_admission_probability = 1.0,
+              double second_chance_ratio = 0.10,
+              uint32_t clock_scan_budget = 64);
 
     // PQ support
     void load_pq_codes_from_disk_index(const std::string& pq_prefix,

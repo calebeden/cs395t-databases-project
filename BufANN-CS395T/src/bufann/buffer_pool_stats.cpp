@@ -4,6 +4,8 @@
 namespace diskann { namespace inplace {
 
 void InPlaceIOStats::reset() {
+    clock_candidates.store(0);
+    frame_capacity_bypasses.store(0);
     sequential_read_ios.store(0);
     sequential_read_bytes.store(0);
     buffer_pool_write_ios.store(0);
@@ -47,7 +49,9 @@ void InPlaceIOStats::reset() {
 
 std::string InPlaceIOStats::to_json() const {
     std::ostringstream ss;
-    ss << "{"
+    ss << "{\"mini_page_backend\":\"fixed_frames_clock\","
+       << "\"clock_candidates\":" << clock_candidates.load() << ","
+       << "\"frame_capacity_bypasses\":" << frame_capacity_bypasses.load() << ","
        << "\"sequential_read_ios\":" << sequential_read_ios.load() << ","
        << "\"sequential_read_bytes\":" << sequential_read_bytes.load() << ","
        << "\"buffer_pool_write_ios\":" << buffer_pool_write_ios.load() << ","

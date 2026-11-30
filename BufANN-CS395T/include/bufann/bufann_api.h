@@ -40,8 +40,9 @@ struct BufANNConfig {
     // --- buffer pool ---
     uint32_t page_size                  = 4096;
     uint32_t buffer_pool_frames         = 16384; // arena bytes = frames * page_size
-    double read_admission_probability   = 0.20;
-    double second_chance_ratio          = 0.10; // oldest fraction; remainder in-place
+    double read_admission_probability   = 1.0;
+    double second_chance_ratio          = 0.10; // deprecated, ignored
+    uint32_t clock_scan_budget          = 64;
     uint32_t flush_budget_pages_per_cycle = 32;
     uint32_t flush_wakeup_ms            = 100;
 

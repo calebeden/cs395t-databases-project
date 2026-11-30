@@ -1,6 +1,7 @@
 #include "bufann/mini_page_buffer_pool.h"
 
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -21,81 +22,170 @@ uint64_t elapsed(Clock::time_point start) {
 uint64_t thread_page_access_count() { return page_accesses; }
 uint64_t thread_physical_reads_count() { return physical_reads; }
 
-// Compact byte layout inside the arena. No vector or per-record allocation is
-// retained outside the arena. Slot images below are temporary operation copies.
-class MiniPageBufferPool::MiniPage {
-    struct Header { uint32_t count, reserved; };
-    struct Meta { uint16_t slot; uint8_t present, dirty, referenced; uint8_t pad[3]; };
-    static_assert(sizeof(Meta) == 8, "slot data stays aligned");
- public:
-    MiniPage(char* data, size_t slot_size) : _data(data), _slot_size(slot_size) {}
-    static size_t bytes(size_t count, size_t slot_size) {
-        return sizeof(Header) + count * ((sizeof(Meta) + slot_size + 7) / 8 * 8);
-    }
-    size_t count() const { return reinterpret_cast<Header*>(_data)->count; }
-    Meta& meta(size_t i) const {
-        return *reinterpret_cast<Meta*>(_data + sizeof(Header) +
-            i * ((sizeof(Meta) + _slot_size + 7) / 8 * 8));
-    }
-    char* value(size_t i) const { return reinterpret_cast<char*>(&meta(i)) + sizeof(Meta); }
-    size_t find(uint16_t slot) const {
-        for (size_t i = 0; i < count(); ++i) if (meta(i).slot == slot) return i;
-        return count();
-    }
-    bool dirty() const {
-        for (size_t i = 0; i < count(); ++i) if (meta(i).dirty) return true;
-        return false;
-    }
-    std::vector<Record> records() const {
-        std::vector<Record> out;
-        out.reserve(count());
-        for (size_t i = 0; i < count(); ++i) {
-            auto& m = meta(i);
-            out.push_back({m.slot, m.present != 0, m.dirty != 0, m.referenced != 0,
-                           std::vector<char>(value(i), value(i) + _slot_size)});
-        }
-        return out;
-    }
-    void initialize(const std::vector<Record>& records) {
-        new (_data) Header{static_cast<uint32_t>(records.size()), 0};
-        for (size_t i = 0; i < records.size(); ++i) {
-            const auto& r = records[i];
-            new (&meta(i)) Meta{r.slot, static_cast<uint8_t>(r.present),
-                static_cast<uint8_t>(r.dirty), static_cast<uint8_t>(r.referenced), {0, 0, 0}};
-            std::memcpy(value(i), r.bytes.data(), _slot_size);
-        }
-    }
- private:
-    char* _data;
-    size_t _slot_size;
-};
-
 MiniPageBufferPool::MiniPageBufferPool(HeapPageLayout layout, MiniPagePoolConfig config,
                                      std::unique_ptr<HeapPageIO> file, InPlaceIOStats* stats)
     : _layout(layout), _config(config), _file(std::move(file)), _stats(stats),
-      _arena(config.capacity_bytes, config.second_chance_ratio),
       _flush_budget(config.flush_budget_pages) {
     _layout.validate();
     if (!_file || !_stats || !std::isfinite(config.read_admission_probability) ||
         config.read_admission_probability < 0 || config.read_admission_probability > 1 ||
-        config.flush_budget_pages == 0 || config.flush_wakeup_ms == 0)
+        !config.flush_budget_pages || !config.flush_wakeup_ms || !config.clock_scan_budget)
         throw std::invalid_argument("invalid mini-page pool configuration");
-    if (size_class(1) + CircularMiniPageArena::alignment > _arena.capacity())
-        throw std::invalid_argument("mini-page cache cannot hold one node");
+    _stride = (static_cast<size_t>(layout.slot_size) + 7) / 8 * 8;
+    const size_t per_frame = _stride + sizeof(Frame) + sizeof(Descriptor) +
+        static_cast<size_t>(layout.slots_per_page) * sizeof(Slot) + 2 * sizeof(uint32_t);
+    _frame_count = config.capacity_bytes / per_frame;
+    if (!_frame_count || _frame_count >= invalid)
+        throw std::invalid_argument("mini-page budget cannot represent its node frames");
+    _payload.reset(new uint64_t[_frame_count * (_stride / 8)]);
+    _slots.reset(new Slot[_frame_count * layout.slots_per_page]);
+    _frames.resize(_frame_count);
+    _descriptors.resize(_frame_count);
+    _free_frames.reserve(_frame_count);
+    _free_descriptors.reserve(_frame_count);
+    _pages.reserve(_frame_count); // No rehash while live descriptors <= frame count.
+    for (size_t i = _frame_count; i-- > 0;) {
+        _free_frames.push_back(static_cast<uint32_t>(i));
+        _free_descriptors.push_back(static_cast<uint32_t>(i));
+    }
 }
 
 MiniPageBufferPool::~MiniPageBufferPool() { stop_bg_flush(); }
 
-MiniPageBufferPool::MiniPage MiniPageBufferPool::mini(uint64_t address) const {
-    return MiniPage(_arena.data(address), _layout.slot_size);
+void MiniPageBufferPool::queue_dirty(uint32_t id) {
+    auto& d = _descriptors[id];
+    d.prev = _dirty_tail;
+    d.next = invalid;
+    if (_dirty_tail != invalid) _descriptors[_dirty_tail].next = id;
+    else _dirty_head = id;
+    _dirty_tail = id;
+    ++_dirty_pages;
 }
-size_t MiniPageBufferPool::size_class(size_t count) const {
-    const size_t needed = MiniPage::bytes(count, _layout.slot_size);
-    const size_t largest = (MiniPage::bytes(_layout.slots_per_page, _layout.slot_size) + 63) / 64 * 64;
-    size_t bytes = 64;
-    while (bytes < needed && bytes < largest) bytes *= 2;
-    return std::min(bytes, largest);
+void MiniPageBufferPool::unqueue_dirty(uint32_t id) {
+    auto& d = _descriptors[id];
+    if (d.prev != invalid) _descriptors[d.prev].next = d.next;
+    else _dirty_head = d.next;
+    if (d.next != invalid) _descriptors[d.next].prev = d.prev;
+    else _dirty_tail = d.prev;
+    d.prev = d.next = invalid;
+    --_dirty_pages;
 }
+void MiniPageBufferPool::release_slot(uint32_t id, uint16_t slot) {
+    auto& d = _descriptors[id];
+    auto& e = slot_entry(id, slot);
+    assert(e.frame != invalid && !e.dirty && d.count != 0);
+    _frames[e.frame].owner = invalid;
+    _free_frames.push_back(e.frame);
+    e = Slot{};
+    if (--d.count == 0) {
+        _pages.erase(d.page);
+        d = Descriptor{};
+        _free_descriptors.push_back(id);
+    }
+}
+uint32_t MiniPageBufferPool::take_frame(uint32_t excluded, size_t& budget) {
+    size_t scanned = 0;
+    while (_free_frames.empty() && budget) {
+        --budget;
+        ++scanned;
+        const auto f = _frames[_hand];
+        _hand = (_hand + 1 == _frame_count) ? 0 : _hand + 1;
+        if (f.owner == invalid || _descriptors[f.owner].page == excluded) continue;
+        auto& e = slot_entry(f.owner, f.slot);
+        if (e.referenced) { e.referenced = false; continue; }
+        if (e.dirty) continue;
+        release_slot(f.owner, f.slot);
+        _stats->evictions.fetch_add(1, std::memory_order_relaxed);
+        _stats->mini_page_cold_records.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (scanned) _stats->clock_candidates.fetch_add(scanned, std::memory_order_relaxed);
+    if (_free_frames.empty()) {
+        // Coalesce notifications. The timed wakeup also bounds a missed notification.
+        if (_dirty_pages && !_pressure.exchange(true, std::memory_order_relaxed))
+            _flush_cv.notify_one();
+        return invalid;
+    }
+    const auto f = _free_frames.back();
+    _free_frames.pop_back();
+    return f;
+}
+
+uint32_t MiniPageBufferPool::create_descriptor(uint32_t page) {
+    assert(!_free_descriptors.empty());
+    const auto id = _free_descriptors.back();
+    _pages.emplace(page, id); // May throw; nothing is published before this succeeds.
+    _free_descriptors.pop_back();
+    _descriptors[id].page = page;
+    return id;
+}
+
+// The common read-admission path uses no temporary records or reservation vector.
+// Unlike a multi-slot commit, it may evict a clean sibling on the same page.
+bool MiniPageBufferPool::admit_slot(uint32_t page, uint16_t slot, const char* bytes) {
+    size_t budget = std::min<size_t>(_config.clock_scan_budget, 2 * _frame_count);
+    const auto frame = take_frame(invalid, budget);
+    if (frame == invalid) {
+        _stats->frame_capacity_bypasses.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    // CLOCK may have removed this page's last slot, so look it up after scanning.
+    const auto it = _pages.find(page);
+    uint32_t id;
+    try { id = it == _pages.end() ? create_descriptor(page) : it->second; }
+    catch (...) { _free_frames.push_back(frame); throw; }
+    auto& e = slot_entry(id, slot);
+    assert(e.frame == invalid);
+    e = Slot{frame, true, false, true};
+    _frames[frame] = Frame{id, slot};
+    ++_descriptors[id].count;
+    std::memcpy(value(frame), bytes, _layout.slot_size);
+    return true;
+}
+
+// Caller holds the page I/O lock and cache mutex. Reserve before publishing.
+bool MiniPageBufferPool::install(uint32_t page, const std::vector<Record>& records) {
+    auto it = _pages.find(page);
+    uint32_t id = it == _pages.end() ? invalid : it->second;
+    size_t missing = 0;
+    for (const auto& r : records)
+        if (id == invalid || slot_entry(id, r.slot).frame == invalid) ++missing;
+    std::vector<uint32_t> reserved;
+    reserved.reserve(missing);
+    size_t budget = std::min<size_t>(_config.clock_scan_budget, 2 * _frame_count);
+    for (size_t i = 0; i < missing; ++i) {
+        const auto frame = take_frame(page, budget);
+        if (frame == invalid) {
+            for (auto f : reserved) _free_frames.push_back(f);
+            _stats->frame_capacity_bypasses.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        reserved.push_back(frame);
+    }
+    if (id == invalid) {
+        try { id = create_descriptor(page); }
+        catch (...) { for (auto f : reserved) _free_frames.push_back(f); throw; }
+    }
+    auto& d = _descriptors[id];
+    size_t next = 0;
+    for (const auto& r : records) {
+        auto& e = slot_entry(id, r.slot);
+        if (e.frame == invalid) {
+            e.frame = reserved[next++];
+            _frames[e.frame] = Frame{id, r.slot};
+            ++d.count;
+        }
+        if (r.present) std::memcpy(value(e.frame), r.bytes.data(), _layout.slot_size);
+        e.present = r.present;
+        e.referenced = true;
+        if (!e.dirty) {
+            if (d.dirty++ == 0) queue_dirty(id);
+            e.dirty = true;
+            _dirty_bytes += _stride;
+        }
+    }
+    return true;
+}
+
 bool MiniPageBufferPool::should_admit() const {
     if (_config.read_admission_probability == 0) return false;
     if (_config.read_admission_probability == 1) return true;
@@ -104,6 +194,8 @@ bool MiniPageBufferPool::should_admit() const {
     return std::generate_canonical<double, 53>(rng) < _config.read_admission_probability;
 }
 void MiniPageBufferPool::check_background_error() const {
+    // Errors are sticky. The ordinary hit path needs no flush-state mutex.
+    if (!_background_failed.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lock(_flush_mutex);
     if (_background_error) std::rethrow_exception(_background_error);
 }
@@ -135,12 +227,11 @@ void MiniPageBufferPool::apply_records(char* page, const std::vector<Record>& re
 void MiniPageBufferPool::overlay(uint32_t page, char* out) const {
     auto it = _pages.find(page);
     if (it == _pages.end()) return;
-    auto view = mini(it->second);
-    for (size_t i = 0; i < view.count(); ++i) {
-        auto& m = view.meta(i);
-        _layout.set_occupied(out, m.slot, m.present);
-        if (m.present)
-            std::memcpy(out + _layout.slot_offset(m.slot), view.value(i), _layout.slot_size);
+    for (uint16_t s = 0; s < _layout.slots_per_page; ++s) {
+        const auto& e = slot_entry(it->second, s);
+        if (e.frame == invalid || !e.dirty) continue;
+        _layout.set_occupied(out, s, e.present);
+        if (e.present) std::memcpy(out + _layout.slot_offset(s), value(e.frame), _layout.slot_size);
     }
 }
 
@@ -155,16 +246,22 @@ std::shared_ptr<AlignedHeapPage> MiniPageBufferPool::read_page(
     return image;
 }
 
-// Caller holds this page's I/O lock. It remains held while the arena mutex is
-// released, so no writer/evictor can change this page during read/merge/write.
+// The page I/O lock serializes dirty snapshots, commits, and writeback.
 void MiniPageBufferPool::flush_page(uint32_t page, std::unique_lock<std::mutex>& lock,
                                    const std::vector<Record>* extra) {
     auto it = _pages.find(page);
     std::vector<Record> records;
-    if (it != _pages.end()) records = mini(it->second).records();
-    const bool dirty = std::any_of(records.begin(), records.end(),
-                                  [](const Record& r) { return r.dirty; });
-    if (!dirty && (!extra || extra->empty())) return;
+    if (it != _pages.end()) {
+        records.reserve(_descriptors[it->second].dirty);
+        for (uint16_t s = 0; s < _layout.slots_per_page; ++s) {
+            const auto& e = slot_entry(it->second, s);
+            if (e.frame == invalid || !e.dirty) continue;
+            records.push_back({s, e.present,
+                e.present ? std::vector<char>(value(e.frame), value(e.frame) + _layout.slot_size)
+                          : std::vector<char>{}});
+        }
+    }
+    if (records.empty() && (!extra || extra->empty())) return;
     lock.unlock();
     try {
         AlignedHeapPage image(_layout.page_size);
@@ -176,129 +273,31 @@ void MiniPageBufferPool::flush_page(uint32_t page, std::unique_lock<std::mutex>&
         _stats->record_io_ns(false, elapsed(begin));
         _stats->pages_flushed.fetch_add(1);
         _stats->dirty_page_bytes_flushed.fetch_add(_layout.page_size);
-    } catch (...) {
-        lock.lock();
-        throw; // dirty state is deliberately unchanged on I/O failure
-    }
+    } catch (...) { lock.lock(); throw; }
     lock.lock();
     it = _pages.find(page);
     if (it == _pages.end()) return;
-    auto view = mini(it->second);
-    if (view.dirty()) {
-        --_dirty_pages;
-        _dirty_bytes -= _arena.allocation_size(it->second) + CircularMiniPageArena::alignment;
-    }
-    for (size_t i = 0; i < view.count(); ++i) view.meta(i).dirty = 0;
+    const auto id = it->second;
+    auto& d = _descriptors[id];
     if (extra) {
         for (const auto& r : *extra) {
-            const size_t i = view.find(r.slot);
-            if (i == view.count()) continue;
-            view.meta(i).present = r.present;
-            view.meta(i).referenced = 1;
-            std::memcpy(view.value(i), r.bytes.data(), _layout.slot_size);
+            auto& e = slot_entry(id, r.slot);
+            if (e.frame == invalid) continue;
+            e.present = r.present;
+            e.referenced = true;
+            if (r.present) std::memcpy(value(e.frame), r.bytes.data(), _layout.slot_size);
         }
     }
-}
-
-void MiniPageBufferPool::erase(uint32_t page) {
-    auto it = _pages.find(page);
-    if (it == _pages.end()) return;
-    if (mini(it->second).dirty()) {
-        --_dirty_pages;
-        _dirty_bytes -= _arena.allocation_size(it->second) + CircularMiniPageArena::alignment;
+    if (d.dirty) {
+        unqueue_dirty(id);
+        _dirty_bytes -= d.dirty * _stride;
+        d.dirty = 0;
     }
-    _arena.release(it->second);
-    _pages.erase(it);
-}
-
-bool MiniPageBufferPool::evict_head(uint32_t excluded, std::unique_lock<std::mutex>& lock) {
-    const uint32_t victim = _arena.head_owner();
-    if (victim == CircularMiniPageArena::no_owner || victim == excluded) return false;
-    // Never wait for another I/O lock while holding our own page's I/O lock.
-    std::unique_lock<std::mutex> io(latch(victim).io, std::try_to_lock);
-    if (!io.owns_lock()) return false;
-    const auto begin = Clock::now();
-    const bool dirty = mini(_pages.at(victim)).dirty();
-    flush_page(victim, lock);
-    erase(victim);
-    _stats->evictions.fetch_add(1);
-    if (dirty) _stats->dirty_evictions.fetch_add(1);
-    _stats->eviction_total_ns.fetch_add(elapsed(begin));
-    return true;
-}
-
-uint64_t MiniPageBufferPool::allocate(size_t bytes, uint32_t page, bool tail_only,
-                                     std::unique_lock<std::mutex>& lock) {
-    if (bytes + CircularMiniPageArena::alignment > _arena.capacity())
-        return CircularMiniPageArena::invalid_address;
-    for (;;) {
-        const uint64_t address = _arena.allocate(bytes, page, tail_only);
-        if (address != CircularMiniPageArena::invalid_address) return address;
-        if (!evict_head(page, lock)) return CircularMiniPageArena::invalid_address;
-    }
-}
-
-bool MiniPageBufferPool::install(uint32_t page, const std::vector<Record>& records,
-                                std::unique_lock<std::mutex>& lock, bool tail_only) {
-    if (records.empty()) { erase(page); return true; }
-    const size_t bytes = size_class(records.size());
-    auto it = _pages.find(page);
-    const bool existing = it != _pages.end();
-    if (existing && !tail_only && _arena.allocation_size(it->second) >= bytes) {
-        auto view = mini(it->second);
-        if (view.dirty()) {
-            --_dirty_pages;
-            _dirty_bytes -= _arena.allocation_size(it->second) + CircularMiniPageArena::alignment;
-        }
-        view.initialize(records);
-        if (view.dirty()) {
-            ++_dirty_pages;
-            _dirty_bytes += _arena.allocation_size(it->second) + CircularMiniPageArena::alignment;
-        }
-        return true;
-    }
-    uint64_t address = allocate(bytes, page, tail_only, lock);
-    if (address == CircularMiniPageArena::invalid_address && existing &&
-        _arena.head_owner() == page) {
-        // The source may itself block the tail. Make it safe to discard before
-        // reclaiming it; requested changes remain in the caller's record copies.
-        // This also lets a hot head mini-page survive a completely full ring.
-        flush_page(page, lock);
-        erase(page);
-        address = allocate(bytes, page, tail_only, lock);
-    }
-    if (address == CircularMiniPageArena::invalid_address) return false;
-    // allocate may unlock during another page's eviction; never keep iterators
-    // or pointers into the directory/arena across that call.
-    erase(page);
-    mini(address).initialize(records);
-    _pages.emplace(page, address);
-    if (mini(address).dirty()) {
-        ++_dirty_pages;
-        _dirty_bytes += _arena.allocation_size(address) + CircularMiniPageArena::alignment;
-    }
-    if (existing && !tail_only) _stats->mini_page_grows.fetch_add(1);
-    return true;
-}
-
-void MiniPageBufferPool::promote(uint32_t page, std::unique_lock<std::mutex>& lock) {
-    auto it = _pages.find(page);
-    if (it == _pages.end() || !_arena.second_chance(it->second)) return;
-    std::unique_lock<std::mutex> io(latch(page).io, std::try_to_lock);
-    if (!io.owns_lock()) return;
-    auto records = mini(it->second).records();
-    if (std::any_of(records.begin(), records.end(),
-                    [](const Record& r) { return !r.referenced && r.dirty; })) {
-        flush_page(page, lock);
-        records = mini(_pages.at(page)).records();
-    }
-    const size_t before = records.size();
-    records.erase(std::remove_if(records.begin(), records.end(),
-                  [](const Record& r) { return !r.referenced; }), records.end());
-    for (auto& r : records) r.referenced = false;
-    if (install(page, records, lock, true)) {
-        _stats->mini_page_promotions.fetch_add(1);
-        _stats->mini_page_cold_records.fetch_add(before - records.size());
+    for (uint16_t s = 0; s < _layout.slots_per_page; ++s) {
+        auto& e = slot_entry(id, s);
+        if (e.frame == invalid) continue;
+        e.dirty = false;
+        if (!e.present) release_slot(id, s);
     }
 }
 
@@ -312,18 +311,16 @@ bool MiniPageBufferPool::read_slot(uint32_t page, uint16_t slot, char* out, bool
     auto hit = [&]() -> int {
         auto it = _pages.find(page);
         if (it == _pages.end()) return -1;
-        auto view = mini(it->second);
-        const size_t i = view.find(slot);
-        if (i == view.count()) return -1;
-        const bool present = view.meta(i).present != 0;
-        std::memcpy(out, view.value(i), _layout.slot_size);
-        view.meta(i).referenced = 1;
+        auto& entry = slot_entry(it->second, slot);
+        if (entry.frame == invalid) return -1;
+        const bool present = entry.present;
+        if (present) std::memcpy(out, value(entry.frame), _layout.slot_size);
+        entry.referenced = true;
         _stats->cache_hits.fetch_add(1);
         return present ? 1 : 0;
     };
     int result = hit();
     if (result >= 0) {
-        promote(page, lock);
         return result != 0;
     }
     lock.unlock();
@@ -353,11 +350,7 @@ bool MiniPageBufferPool::read_slot(uint32_t page, uint16_t slot, char* out, bool
     std::memcpy(out, source + _layout.slot_offset(slot), _layout.slot_size);
     lock.lock();
     if (present && admit && (force_admit || should_admit())) {
-        std::vector<Record> records;
-        auto it = _pages.find(page);
-        if (it != _pages.end()) records = mini(it->second).records();
-        records.push_back({slot, true, false, true, std::vector<char>(out, out + _layout.slot_size)});
-        if (install(page, records, lock)) _stats->mini_page_admissions.fetch_add(1);
+        if (admit_slot(page, slot, out)) _stats->mini_page_admissions.fetch_add(1);
         else _stats->mini_page_admission_skips.fetch_add(1);
     } else {
         _stats->mini_page_admission_skips.fetch_add(1);
@@ -370,18 +363,7 @@ void MiniPageBufferPool::write_records(uint32_t page, const std::vector<Record>&
     check_background_error();
     std::lock_guard<std::mutex> io(latch(page).io);
     std::unique_lock<std::mutex> lock(_mutex);
-    std::vector<Record> records;
-    auto it = _pages.find(page);
-    if (it != _pages.end()) records = mini(it->second).records();
-    for (const auto& change : changes) {
-        auto old = std::find_if(records.begin(), records.end(),
-                              [&](const Record& r) { return r.slot == change.slot; });
-        if (old == records.end()) records.push_back(change);
-        else *old = change;
-    }
-    // Cache admission is never sampled for writes. If contention/capacity
-    // prevents allocation, merge through to the backing page synchronously.
-    if (!install(page, records, lock)) {
+    if (!install(page, changes)) {
         flush_page(page, lock, &changes);
         _stats->mini_page_write_throughs.fetch_add(1);
     }
@@ -478,14 +460,14 @@ void MiniPageBufferPool::WriteAccess::commit() {
             const char* before = _original->data() + layout.slot_offset(slot);
             if (present != layout.occupied(_original->data(), slot) ||
                 (present && std::memcmp(value, before, layout.slot_size) != 0))
-                changes.push_back({slot, present, true, true,
+                changes.push_back({slot, present,
                                    std::vector<char>(value, value + layout.slot_size)});
         }
     } else {
         for (const auto& item : _slots) {
             const auto& copy = item.second;
             if (copy.dirty && copy.bytes != copy.before)
-                changes.push_back({item.first, copy.present, true, true, copy.bytes});
+                changes.push_back({item.first, copy.present, copy.bytes});
         }
     }
     _pool.write_records(_page, changes);
@@ -502,6 +484,8 @@ MiniPageBufferPool::prefetch(const std::vector<NodeRequest>& requests, bool quer
     std::set<size_t> stripes;
     for (const auto& request : requests) {
         if (request.page_id >= total_pages()) throw std::out_of_range("prefetch page");
+        if (request.slot != all_slots && request.slot >= _layout.slots_per_page)
+            throw std::out_of_range("prefetch slot");
         groups[request.page_id].push_back(request.slot);
         stripes.insert(request.page_id % latch_count);
     }
@@ -518,9 +502,8 @@ MiniPageBufferPool::prefetch(const std::vector<NodeRequest>& requests, bool quer
             auto it = _pages.find(group.first);
             bool complete = it != _pages.end();
             if (complete) {
-                auto view = mini(it->second);
                 for (uint16_t slot : group.second) {
-                    if (slot == all_slots || view.find(slot) == view.count()) {
+                    if (slot == all_slots || slot_entry(it->second, slot).frame == invalid) {
                         complete = false;
                         break;
                     }
@@ -577,21 +560,34 @@ void MiniPageBufferPool::warm_page(uint32_t page) {
 }
 uint32_t MiniPageBufferPool::flush_dirty_budget(uint32_t max_pages) {
     check_background_error();
-    std::vector<uint32_t> pages;
+    uint32_t flushed = 0;
+    size_t visits;
     {
         std::lock_guard<std::mutex> lock(_mutex);
-        for (const auto& p : _pages) if (mini(p.second).dirty()) pages.push_back(p.first);
+        visits = max_pages ? std::min<size_t>(_dirty_pages, size_t(max_pages) * 2) : _dirty_pages;
     }
-    std::sort(pages.begin(), pages.end());
-    uint32_t flushed = 0;
-    for (uint32_t page : pages) {
-        std::lock_guard<std::mutex> io(latch(page).io);
+    while (visits--) {
+        uint32_t page;
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            if (_dirty_head == invalid) break;
+            const auto id = _dirty_head;
+            page = _descriptors[id].page;
+            // Rotate before trying I/O so a busy stripe cannot starve other pages.
+            unqueue_dirty(id);
+            queue_dirty(id);
+        }
+        std::unique_lock<std::mutex> io(latch(page).io, std::defer_lock);
+        if (max_pages) {
+            if (!io.try_lock()) continue;
+        } else {
+            io.lock();
+        }
         std::unique_lock<std::mutex> lock(_mutex);
         auto it = _pages.find(page);
-        if (it == _pages.end() || !mini(it->second).dirty()) continue;
+        if (it == _pages.end() || !_descriptors[it->second].dirty) continue;
         flush_page(page, lock);
-        ++flushed;
-        if (max_pages && flushed >= max_pages) break;
+        if (++flushed == max_pages) break;
     }
     return flushed;
 }
@@ -601,20 +597,23 @@ uint32_t MiniPageBufferPool::dirty_page_count() const {
 }
 double MiniPageBufferPool::dirty_ratio() const {
     std::lock_guard<std::mutex> lock(_mutex);
-    return static_cast<double>(_dirty_bytes) / _arena.capacity();
+    return static_cast<double>(_dirty_bytes) / (_frame_count * _stride);
 }
 MiniPageBufferPool::Snapshot MiniPageBufferPool::snapshot() const {
     std::lock_guard<std::mutex> lock(_mutex);
-    size_t nodes = 0;
-    for (const auto& p : _pages) nodes += mini(p.second).count();
-    return {_arena.capacity(), _arena.live_bytes(), _pages.size(), nodes, _dirty_pages};
+    const size_t nodes = _frame_count - _free_frames.size();
+    const size_t metadata = _frames.capacity() * sizeof(Frame) +
+        _descriptors.capacity() * sizeof(Descriptor) +
+        _frame_count * _layout.slots_per_page * sizeof(Slot) +
+        (_free_frames.capacity() + _free_descriptors.capacity()) * sizeof(uint32_t);
+    return {_config.capacity_bytes, nodes * _stride, _pages.size(), nodes, _dirty_pages,
+            _frame_count, _frame_count * _stride, metadata, _pages.bucket_count()};
 }
 bool MiniPageBufferPool::cached(uint32_t page, uint16_t slot) const {
+    if (slot >= _layout.slots_per_page) return false;
     std::lock_guard<std::mutex> lock(_mutex);
     auto it = _pages.find(page);
-    if (it == _pages.end()) return false;
-    auto view = mini(it->second);
-    return view.find(slot) != view.count();
+    return it != _pages.end() && slot_entry(it->second, slot).frame != invalid;
 }
 void MiniPageBufferPool::set_flush_budget_pages_per_cycle(uint32_t pages) {
     _flush_budget.store(std::max(1u, pages));
@@ -629,15 +628,18 @@ void MiniPageBufferPool::start_bg_flush(float high, float low) {
             while (_flush_running.load()) {
                 std::unique_lock<std::mutex> wait(_flush_mutex);
                 _flush_cv.wait_for(wait, std::chrono::milliseconds(_config.flush_wakeup_ms),
-                                  [this] { return !_flush_running.load(); });
+                                  [this] { return !_flush_running.load() || _pressure.load(); });
                 wait.unlock();
-                if (!_flush_running.load() || dirty_ratio() <= high) continue;
+                if (!_flush_running.load()) break;
+                if (_pressure.exchange(false)) flush_dirty_budget(_flush_budget.load());
+                if (dirty_ratio() <= high) continue;
                 while (_flush_running.load() && dirty_ratio() > low)
                     if (flush_dirty_budget(_flush_budget.load()) == 0) break;
             }
         } catch (...) {
             std::lock_guard<std::mutex> lock(_flush_mutex);
             _background_error = std::current_exception();
+            _background_failed.store(true, std::memory_order_release);
             _flush_running.store(false);
         }
     });

@@ -88,9 +88,11 @@ static int do_build(int argc, char **argv) {
     cfg.memory_budget_gb  = std::stof(get_arg(argc, argv, "--memory_budget_gb",  "0.0"));
     cfg.buffer_pool_frames = static_cast<uint32_t>(std::stoul(get_arg(argc, argv, "--buffer_pool_frames", "16384")));
     cfg.read_admission_probability = std::stod(
-        get_arg(argc, argv, "--read_admission_probability", "0.20"));
+        get_arg(argc, argv, "--read_admission_probability", "1.0"));
     cfg.second_chance_ratio = std::stod(
-        get_arg(argc, argv, "--second_chance_ratio", "0.10"));
+        get_arg(argc, argv, "--second_chance_ratio", "0.10")); // compatibility only
+    cfg.clock_scan_budget = static_cast<uint32_t>(std::stoul(
+        get_arg(argc, argv, "--clock_scan_budget", "64")));
     cfg.saturate_graph    = (get_arg(argc, argv, "--saturate_graph", "0") != "0");
 
     const std::string metric_str = get_arg(argc, argv, "--metric", "L2");
@@ -133,7 +135,7 @@ int main(int argc, char **argv) {
                      "        [--build_threads N] [--beamwidth N] [--pq_chunks N]\n"
                      "        [--memory_budget_gb f] [--build_temp_dir path]\n"
                      "        [--metric L2|cosine] [--buffer_pool_frames N]\n"
-                     "        [--read_admission_probability 0.20] [--second_chance_ratio 0.10]\n"
+                     "        [--read_admission_probability 1.0] [--clock_scan_budget 64]\n"
                      "        [--saturate_graph 0|1]" << std::endl;
         return 0;
     }

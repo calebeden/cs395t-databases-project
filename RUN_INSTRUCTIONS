@@ -1,0 +1,121 @@
+The commands below assume **Linux or WSL on your Windows experiment machine**. This checkout’s BufANN backend uses Linux AIO and POSIX APIs, so these are Bash commands, not native PowerShell commands.
+
+**1. Build the executables**
+
+From the project root:
+
+```bash
+cd BufANN-CS395T
+
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release \
+  --target bufann_index_builder bufann_driver -j"$(nproc)"
+```
+
+Use your existing experiment environment with its MKL, OpenMP, and other repository dependencies configured.
+
+**2. Build a new index**
+
+Example for 128-dimensional float vectors:
+
+```bash
+mkdir -p indexes/sift1m results
+
+./build/tests/bufann_index_builder \
+  --data_type float \
+  --data_file /path/to/base.bin \
+  --index_prefix "$PWD/indexes/sift1m/index" \
+  --dim 128 \
+  --R 64 \
+  --L 100 \
+  --alpha 1.2 \
+  --build_threads 8 \
+  --buffer_pool_frames 16384 \
+  --read_admission_probability 1.0 \
+  --clock_scan_budget 64
+```
+
+Supply the repository’s binary vector format, rather than passing `.fvecs` directly. Match `data_type` and `dim` to your dataset.
+
+**Existing BufANN indexes can be reused:** this change does not alter their disk format. For allocator comparisons, reuse the same index to avoid differences in graph construction.
+
+**3. Run a query benchmark**
+
+```bash
+./build/tests/bufann_driver \
+  --data_type float \
+  --index_prefix "$PWD/indexes/sift1m/index" \
+  --dim 128 \
+  --workload search_only \
+  --query_file /path/to/queries.bin \
+  --gt_file /path/to/groundtruth.bin \
+  --recall_at 10 \
+  --search_L 100 \
+  --beamwidth 4 \
+  --query_threads 8 \
+  --buffer_pool_frames 16384 \
+  --read_admission_probability 1.0 \
+  --clock_scan_budget 64 \
+  --result_file "$PWD/results/query.json" \
+  2>&1 | tee results/query.log
+```
+
+Ground truth must match the indexed vectors and query file. If your existing index uses PQ, retain its matching PQ configuration and artifacts.
+
+`buffer_pool_frames` still specifies the budget in **disk-page units**, despite the allocator using node-sized frames:
+
+| Value | Budget at 4 KiB/page |
+|---:|---:|
+| 4096 | 16 MiB |
+| 16384 | 64 MiB |
+| 65536 | 256 MiB |
+| 262144 | 1 GiB |
+
+Hash allocations and temporary buffers add memory beyond that budget.
+
+**4. Use your existing benchmark pipeline**
+
+If you already have the dataset profile and canonical DiskANN index configured:
+
+```bash
+export DATASET=sift1m
+export BUFANN_BUFFER_POOL_FRAMES=16384
+export BUFANN_READ_ADMISSION_PROBABILITY=1.0
+export BUFANN_CLOCK_SCAN_BUDGET=64
+export QUERY_THREADS=8
+export SEARCH_L=100
+export BEAMWIDTH=4
+
+bash benchmark/BufANN/sift/query_prepare.sh
+bash benchmark/BufANN/sift/query.sh
+```
+
+`query_prepare.sh` provisions an index from the configured canonical DiskANN index and prepares ground truth; it resets the workload’s preparation directory. It is a separate route from manually building an index above.
+
+The default result directory is:
+
+```text
+eval_tempfiles/sift1m/BufANN/query/
+```
+
+**5. Run correctness tests and the allocator microbenchmark**
+
+From inside `BufANN-CS395T`:
+
+```bash
+bash tests/mini_pages/run_tests.sh
+
+SANITIZE=address,undefined bash tests/mini_pages/run_tests.sh
+SANITIZE=thread bash tests/mini_pages/run_tests.sh
+
+bash tests/mini_pages/run_benchmark.sh
+```
+
+Compare against a separate circular-buffer checkout:
+
+```bash
+BUFANN_SOURCE_DIR=/path/to/old/BufANN-CS395T \
+  bash tests/mini_pages/run_benchmark.sh
+```
+
+For the actual ANN comparison, keep the index, queries, admission probability, warmup, threads, and search parameters identical. Sweep cache budgets and repeat runs. Compare **QPS, recall, tail latency, physical reads, hit rate, and measured memory** together—the microbenchmark’s CPU improvement alone does not establish an ANN throughput improvement.

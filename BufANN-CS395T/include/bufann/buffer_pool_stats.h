@@ -50,7 +50,11 @@ struct InPlaceIOStats {
     std::atomic<uint64_t> update_io_ns{0};
     std::atomic<uint64_t> total_io_ns{0};
 
-    // Mini-page counters: record requests and resident arena allocations.
+    std::atomic<uint64_t> clock_candidates{0};
+    std::atomic<uint64_t> frame_capacity_bypasses{0};
+
+    // Mini-page counters: node admissions and frame reclamation. Legacy
+    // promotion/growth counters remain zero for the fixed-frame backend.
     std::atomic<uint64_t> mini_page_admissions{0};
     std::atomic<uint64_t> mini_page_admission_skips{0};
     std::atomic<uint64_t> mini_page_promotions{0};

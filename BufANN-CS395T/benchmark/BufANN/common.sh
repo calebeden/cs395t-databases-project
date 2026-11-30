@@ -262,5 +262,8 @@ run_bufann_driver() {
         --max_dataset_size "$NPTS_FULL" \
         "${warmup_args[@]}" \
         "${preload_args[@]}" \
-        "$@" 2>&1 | tee "$output_dir/run.log"
+        "$@" \
+        --read_admission_probability "${BUFANN_READ_ADMISSION_PROBABILITY:-1.0}" \
+        --clock_scan_budget "${BUFANN_CLOCK_SCAN_BUDGET:-64}" \
+        2>&1 | tee "$output_dir/run.log"
 }

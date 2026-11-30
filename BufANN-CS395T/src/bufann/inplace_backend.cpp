@@ -583,7 +583,8 @@ void InPlaceGraphStore::init(uint32_t dim, uint32_t Mmax,
                              bool truncate_heap,
                              uint32_t max_nodes,
                              double read_admission_probability,
-                             double second_chance_ratio) {
+                             double second_chance_ratio,
+                             uint32_t clock_scan_budget) {
     _dim       = dim;
     _aligned_dim = (uint32_t)ROUND_UP(dim, 8);
     _Mmax      = Mmax;
@@ -614,6 +615,7 @@ void InPlaceGraphStore::init(uint32_t dim, uint32_t Mmax,
     cache.capacity_bytes = static_cast<size_t>(page_size) * buffer_pool_frames;
     cache.read_admission_probability = read_admission_probability;
     cache.second_chance_ratio = second_chance_ratio;
+    cache.clock_scan_budget = clock_scan_budget;
     cache.flush_budget_pages = flush_budget_pages_per_cycle;
     cache.flush_wakeup_ms = flush_wakeup_ms;
     _bp = std::make_unique<MiniPageBufferPool>(

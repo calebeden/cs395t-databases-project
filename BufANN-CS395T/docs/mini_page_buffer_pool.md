@@ -1,71 +1,60 @@
-# Mini-page buffer pool
+# Fixed-frame mini-page buffer pool
 
-## Design agreed before implementation
+The implementation follows [DESIGN_SPEC.md](../../DESIGN_SPEC.md), which includes
+the full cache-hit/miss sequence, memory accounting, synchronization, and writeback.
 
-The reference is Bf-Tree sections 3–5
-([paper](https://badrish.net/papers/bftree-vldb2024.pdf)), together with
-`../bf-tree/src/circular_buffer/mod.rs`, `mini_page_op.rs`, and `tree.rs`.
-Heap files and node IDs keep their existing format. Cache granularity changes
-from a complete heap page to complete node slots. Slot bytes include the node
-header, vector, and reserved neighbor-ID array; the cache does not interpret
-the vector type.
+One hash entry identifies the mini-page for a physical heap page. Its directly
+indexed slot map locates fixed node frames in a preallocated payload arena.
+Siblings share a descriptor but need not occupy adjacent frames. CLOCK reclaims
+individual clean frames with a bounded scan. Hits set a reference bit and copy
+only the requested node into the existing guard; growth and aging never relocate
+surviving nodes. The circular allocator remains as reference code and a standalone
+regression test, but is no longer linked into the production cache.
 
-One mini-page belongs to one heap page. It packs the selected slot numbers and
-their bytes, with per-record presence, dirty, and reference flags. Multiple
-cached slots from that heap page share the same mini-page. Read admission is
-configurable (default 20%); updates always take effect, independently of read
-admission. Missing slots still require an aligned whole-page disk read.
+Clean read admission defaults to 100%. Configure it with
+`--read_admission_probability` (0 through 1); explicit warmup overrides sampling.
+`--clock_scan_budget` defaults to 64 candidates per admission/commit. The legacy
+`--second_chance_ratio` option is accepted but ignored. Benchmark wrappers accept
+`BUFANN_READ_ADMISSION_PROBABILITY` and `BUFANN_CLOCK_SCAN_BUDGET`; explicit command
+line options take precedence.
 
-The cache arena is a fixed byte budget, retaining the existing
-`buffer_pool_frames * page_size` configuration. Variable-sized allocations
-append at a logical tail and wrap around the arena. Freed allocations can be
-reused through size-class free lists. The oldest 10% of the address window is
-the second-chance region, not a separate cache: accessing a mini-page there
-copies its referenced records to the tail and clears their reference bits.
-Cold clean records are discarded; cold dirty records trigger a page merge
-before removal. Untouched mini-pages are evicted at the head. Growth uses the
-same allocate/copy/free mechanism.
+Dirty slots are grouped by physical page for read/merge/write. A read with no
+available clean victim bypasses caching without forcing a write. A commit with
+insufficient frame space writes its source page through, preserving dirty siblings.
+Failed I/O leaves existing dirty cache records intact. Existing explicit background
+flush controls remain; the worker also responds to admission pressure when enabled.
 
-## Components and concurrency
+`buffer_pool_frames * page_size` budgets the fixed payload and metadata arrays.
+Hash allocations, fixed control/latch storage, and temporary guard/I/O buffers are
+additional. `Snapshot` reports payload capacity/occupancy, fixed metadata bytes,
+frame capacity, mini-page count, and hash bucket count. Measure total resident
+memory when comparing allocators. Legacy growth/promotion counters stay zero;
+`clock_candidates` and `frame_capacity_bypasses` identify eviction work and pressure.
 
-- `HeapPageIO` owns aligned page reads, writes, and heap growth. Its POSIX
-  implementation checks I/O errors; the Linux subclass preserves batched AIO.
-- `CircularMiniPageArena` owns allocation, wraparound, holes, and the
-  second-chance address calculation. It has no graph or I/O dependencies.
-- `MiniPageBufferPool` owns the page-to-mini-page directory, admission,
-  growth, promotion, merge/writeback, statistics, and flush scheduling.
-- Scoped read/write access objects own copies of the requested records.
-  BufANN's existing node references point into those copies and remain valid
-  for the guard's lifetime, even if the arena relocates the mini-page.
+Run the dependency-free tests from the repository root:
 
-Page access uses bounded striped read/write latches. Updates commit before
-releasing the exclusive latch. Separate striped I/O locks serialize merges
-for a backing page. The arena/directory mutex is never held across disk I/O.
-Eviction only *tries* another page's I/O lock, avoiding cycles when an
-allocation already holds a lock for its own page. If admission cannot make
-space, clean reads bypass admission; writes merge through to disk. This keeps
-the arena bounded even under contention or very small cache budgets.
+```sh
+bash BufANN-CS395T/tests/mini_pages/run_tests.sh
+SANITIZE=address,undefined bash BufANN-CS395T/tests/mini_pages/run_tests.sh
+SANITIZE=thread bash BufANN-CS395T/tests/mini_pages/run_tests.sh
+```
 
-Full-page scratch buffers are temporary and are used for misses, maintenance
-scans, and merges. Batch prefetches are shared by requests for the same page
-and validated against page-latch generations before use. They are not a
-second persistent page cache. A failed write must leave dirty cache records
-intact and report the error.
+The allocator uses standard C++ without new OS dependencies. Existing storage
+backends and platform branches remain intact. Standalone tests exercise the POSIX
+adapter on macOS; they do not establish full Windows/Linux ANN build compatibility
+or an ANN throughput improvement. Compare real query traces at equal admission
+probabilities and measured memory budgets on the experiment machine.
 
-Logical insert visibility and the existing tombstone/repair/reclamation
-sequence remain graph-level responsibilities. Reclaimed slots must invalidate
-cached records; reusing a slot must never expose its previous node.
+A storage-free microbenchmark is also available:
 
-## Implementation and validation sequence
+```sh
+bash BufANN-CS395T/tests/mini_pages/run_benchmark.sh
+BUFANN_SOURCE_DIR=/path/to/baseline/BufANN-CS395T \
+  bash BufANN-CS395T/tests/mini_pages/run_benchmark.sh
+```
 
-1. Implement and exercise the standalone circular allocator and heap I/O.
-2. Implement mini-page admission, grouping, promotion/shrink, eviction, and
-   merge/writeback with deterministic memory-backed I/O tests.
-3. Replace BufANN's pool and guard internals, update allocation/reclamation
-   paths, and preserve batch I/O, warmup, statistics, and configuration.
-4. Test admission boundaries and the 20% default, multiple vector slot sizes,
-   dirty merge preservation, wraparound/free-list reuse, cold-record removal,
-   failure handling, slot deletion/reuse, and concurrent accesses.
-5. Build the available targets and review the final diff. The current host is
-   macOS/arm64; the full ANN build additionally requires Linux, OpenMP, MKL,
-   and libaio. Keep the core tests independent of those dependencies.
+It compiles the same harness against either checkout, with a 1 MiB nominal cache,
+392-byte slots, 100% admission, and one million accesses per workload. The backing
+file is simulated with a memory copy; results isolate CPU/cache-policy costs and
+exclude SSD latency, ANN traversal/PQ work, and query concurrency. Repeated runs
+and real workload tests are necessary. Equal nominal budgets are not equal RSS.

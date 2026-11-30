@@ -1,7 +1,6 @@
 #pragma once
 
 #include "bufann/buffer_pool_stats.h"
-#include "bufann/circular_mini_page_arena.h"
 
 #include <array>
 #include <atomic>
@@ -80,8 +79,9 @@ class PosixHeapPageIO : public HeapPageIO {
 
 struct MiniPagePoolConfig {
     size_t capacity_bytes = 64 * 1024 * 1024;
-    double read_admission_probability = 0.20;
-    double second_chance_ratio = 0.10;
+    double read_admission_probability = 1.0;
+    double second_chance_ratio = 0.10; // deprecated, ignored
+    uint32_t clock_scan_budget = 64;
     uint32_t flush_budget_pages = 32;
     uint32_t flush_wakeup_ms = 100;
 };
@@ -100,6 +100,8 @@ class MiniPageBufferPool {
     };
     struct Snapshot {
         size_t capacity_bytes, allocated_bytes, mini_pages, cached_nodes, dirty_pages;
+        size_t frame_capacity, payload_capacity_bytes, fixed_metadata_bytes;
+        size_t hash_buckets; // Bucket/node allocator overhead is implementation-dependent.
     };
 
     MiniPageBufferPool(HeapPageLayout layout, MiniPagePoolConfig config,
@@ -108,7 +110,7 @@ class MiniPageBufferPool {
     MiniPageBufferPool(const MiniPageBufferPool&) = delete;
     MiniPageBufferPool& operator=(const MiniPageBufferPool&) = delete;
 
-    // Guards own record copies. Cache movement and eviction never invalidate
+    // Guards own record copies. Cache eviction never invalidates
     // a pointer returned by a guard. Only one write guard per page is active.
     class PageAccess {
      public:
@@ -172,16 +174,39 @@ class MiniPageBufferPool {
     uint32_t grow_heap(uint32_t count) { return _file->grow(count); }
     uint32_t total_pages() const { return _file->total_pages(); }
     void set_total_pages(uint32_t pages) { _file->set_total_pages(pages); }
-    size_t capacity_bytes() const { return _arena.capacity(); }
+    size_t capacity_bytes() const { return _config.capacity_bytes; }
     const HeapPageLayout& layout() const { return _layout; }
 
  private:
     struct Record {
         uint16_t slot;
-        bool present, dirty, referenced;
+        bool present;
         std::vector<char> bytes;
     };
-    class MiniPage;
+    static constexpr uint32_t invalid = UINT32_MAX;
+    struct Slot {
+        uint32_t frame = invalid;
+        bool present = false, dirty = false, referenced = false;
+    };
+    struct Descriptor {
+        uint32_t page = invalid, count = 0, dirty = 0;
+        uint32_t prev = invalid, next = invalid;
+    };
+    struct Frame { uint32_t owner = invalid; uint16_t slot = 0; };
+    Slot& slot_entry(uint32_t id, uint16_t slot) const {
+        return _slots[static_cast<size_t>(id) * _layout.slots_per_page + slot];
+    }
+    char* value(uint32_t frame) const {
+        return reinterpret_cast<char*>(_payload.get()) + static_cast<size_t>(frame) * _stride;
+    }
+    void queue_dirty(uint32_t id);
+    void unqueue_dirty(uint32_t id);
+    void release_slot(uint32_t id, uint16_t slot);
+    uint32_t take_frame(uint32_t excluded, size_t& budget);
+    uint32_t create_descriptor(uint32_t page);
+    bool admit_slot(uint32_t page, uint16_t slot, const char* bytes);
+    bool install(uint32_t page, const std::vector<Record>& records);
+
     struct PageLatch {
         std::shared_mutex data;
         std::mutex io;
@@ -189,7 +214,6 @@ class MiniPageBufferPool {
     };
     static constexpr size_t latch_count = 4096;
     PageLatch& latch(uint32_t page) { return _latches[page % latch_count]; }
-    MiniPage mini(uint64_t address) const;
     bool should_admit() const;
     void check_background_error() const;
     bool read_slot(uint32_t page, uint16_t slot, char* out, bool admit,
@@ -198,27 +222,26 @@ class MiniPageBufferPool {
                    std::shared_ptr<PrefetchedPage>* retain_miss = nullptr);
     std::shared_ptr<AlignedHeapPage> read_page(uint32_t page, bool query, bool sequential);
     void physical_read(uint32_t page, char* out, bool query, bool sequential);
-    void overlay(uint32_t page, char* out) const; // arena mutex held
+    void overlay(uint32_t page, char* out) const; // cache mutex held
     void apply_records(char* page, const std::vector<Record>& records) const;
     void write_records(uint32_t page, const std::vector<Record>& records);
-    bool install(uint32_t page, const std::vector<Record>& records,
-                 std::unique_lock<std::mutex>& lock, bool tail_only = false);
-    uint64_t allocate(size_t bytes, uint32_t owner, bool tail_only,
-                      std::unique_lock<std::mutex>& lock);
-    bool evict_head(uint32_t excluded, std::unique_lock<std::mutex>& lock);
-    void promote(uint32_t page, std::unique_lock<std::mutex>& lock);
     void flush_page(uint32_t page, std::unique_lock<std::mutex>& lock,
                     const std::vector<Record>* extra = nullptr);
-    void erase(uint32_t page); // arena mutex held
-    size_t size_class(size_t records) const;
 
     HeapPageLayout _layout;
     MiniPagePoolConfig _config;
     std::unique_ptr<HeapPageIO> _file;
     InPlaceIOStats* _stats;
     mutable std::mutex _mutex;
-    CircularMiniPageArena _arena;
-    std::unordered_map<uint32_t, uint64_t> _pages;
+    size_t _stride = 0, _frame_count = 0, _hand = 0;
+    std::unique_ptr<uint64_t[]> _payload;
+    std::unique_ptr<Slot[]> _slots;
+    std::vector<Frame> _frames;
+    std::vector<Descriptor> _descriptors;
+    std::vector<uint32_t> _free_frames, _free_descriptors;
+    std::unordered_map<uint32_t, uint32_t> _pages;
+    uint32_t _dirty_head = invalid, _dirty_tail = invalid;
+    std::atomic<bool> _pressure{false};
     size_t _dirty_pages = 0;
     size_t _dirty_bytes = 0;
     std::array<PageLatch, latch_count> _latches;
@@ -227,6 +250,7 @@ class MiniPageBufferPool {
     std::thread _flush_thread;
     mutable std::mutex _flush_mutex;
     std::condition_variable _flush_cv;
+    std::atomic<bool> _background_failed{false};
     std::exception_ptr _background_error;
 };
 
